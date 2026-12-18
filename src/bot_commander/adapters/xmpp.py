@@ -29,6 +29,8 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+_THREAD_JOIN_TIMEOUT = 5.0
+
 
 class XmppAdapter(BotAdapter):
     """Adapter for xmpp-bot library."""
@@ -48,7 +50,14 @@ class XmppAdapter(BotAdapter):
         self._thread.start()
 
         future = asyncio.run_coroutine_threadsafe(self._async_init(config), self._loop)
-        future.result(timeout=30)
+        try:
+            future.result(timeout=30)
+        except BaseException:
+            # A half-started bot keeps reconnecting on this loop; stop it before
+            # the caller retries with a new adapter.
+            future.cancel()
+            self.shutdown()
+            raise
         logger.info("XMPP bot initialized")
 
     def _run_loop(self) -> None:
@@ -90,9 +99,13 @@ class XmppAdapter(BotAdapter):
         if self._on_message:
             self._on_message(msg)
 
+    def _loop_running(self) -> bool:
+        """Work queued on a stopped loop never runs and is never released."""
+        return XMPP_AVAILABLE and self._loop is not None and self._loop.is_running()
+
     def reply(self, user_id: str, text: str) -> None:
         """Send a reply to an XMPP user."""
-        if XMPP_AVAILABLE and self._loop:
+        if self._loop_running():
             asyncio.run_coroutine_threadsafe(
                 XmppBot.get_instance().reply_to_user(text, user_id),
                 self._loop,
@@ -100,7 +113,7 @@ class XmppAdapter(BotAdapter):
 
     def send_audio_file(self, user_id: str, audio_path: str) -> None:
         """Send an audio file to an XMPP user via HTTP File Upload."""
-        if XMPP_AVAILABLE and self._loop:
+        if self._loop_running():
             future = asyncio.run_coroutine_threadsafe(
                 XmppBot.get_instance().send_audio_file(audio_path, user_id),
                 self._loop,
@@ -112,6 +125,12 @@ class XmppAdapter(BotAdapter):
         bot = XmppBot.get_instance()
         await bot.flush(timeout=5.0)
         bot.disconnect()
+        # Tasks left on a stopped loop never finish and keep their sockets alive.
+        current = asyncio.current_task()
+        leftover = [task for task in asyncio.all_tasks() if task is not current]
+        for task in leftover:
+            task.cancel()
+        await asyncio.gather(*leftover, return_exceptions=True)
 
     def shutdown(self) -> None:
         """Shutdown the XMPP bot connection."""
@@ -128,6 +147,10 @@ class XmppAdapter(BotAdapter):
                     logger.warning("Async shutdown timed out, forcing loop stop")
             if self._loop:
                 self._loop.call_soon_threadsafe(self._loop.stop)
+            if self._thread and self._thread is not threading.current_thread():
+                self._thread.join(timeout=_THREAD_JOIN_TIMEOUT)
+            # The loop is deliberately not closed: a c-ares DNS query still pending
+            # when the loop closes leaves its UDP socket open for good.
         except Exception as e:
             logger.error("Error shutting down XMPP bot: %s", e, exc_info=True)
 
